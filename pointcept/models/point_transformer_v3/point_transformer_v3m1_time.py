@@ -12,7 +12,10 @@ import torch
 import torch.nn as nn
 import spconv.pytorch as spconv
 import torch_scatter
-from timm.models.layers import DropPath
+try:
+    from timm.layers import DropPath
+except ImportError:
+    from timm.models.layers import DropPath
 
 try:
     import flash_attn
@@ -361,6 +364,7 @@ class SerializedPooling(PointModule):
         act_layer=None,
         reduce="max",
         shuffle_orders=True,
+        shuffle_orders_eval=None,
         traceable=True,  # record parent and cluster
         T_dim=-1,
     ):
@@ -375,6 +379,9 @@ class SerializedPooling(PointModule):
         assert reduce in ["sum", "mean", "min", "max"]
         self.reduce = reduce
         self.shuffle_orders = shuffle_orders
+        self.shuffle_orders_eval = (
+            shuffle_orders if shuffle_orders_eval is None else shuffle_orders_eval
+        )
         self.traceable = traceable
 
         self.proj = nn.Linear(in_channels, out_channels)
@@ -420,8 +427,9 @@ class SerializedPooling(PointModule):
             ),
         )
 
-        if self.shuffle_orders:
-            perm = torch.randperm(code.shape[0])
+        shuffle_orders = self.shuffle_orders if self.training else self.shuffle_orders_eval
+        if shuffle_orders:
+            perm = torch.randperm(code.shape[0], device=code.device)
             code = code[perm]
             order = order[perm]
             inverse = inverse[perm]
@@ -536,6 +544,7 @@ class Embedding(PointModule):
 class PointTransformerV3Time(PointModule):
     def __init__(
         self,
+        embedding_type="PT_embedding",
         in_channels=6,
         order=("z", "z-trans"),
         stride=(2, 2, 2, 2),
@@ -554,13 +563,15 @@ class PointTransformerV3Time(PointModule):
         proj_drop=0.0,
         drop_path=0.3,
         pre_norm=True,
-        shuffle_orders=True,
+        shuffle_orders=False,
+        shuffle_orders_eval=None,
         enable_rpe=False,
         enable_flash=True,
         upcast_attention=False,
         upcast_softmax=False,
         cls_mode=False,
         pdnorm_bn=False,
+        turn_off_bn=False,
         pdnorm_ln=False,
         pdnorm_decouple=True,
         pdnorm_adaptive=False,
@@ -573,6 +584,9 @@ class PointTransformerV3Time(PointModule):
         self.order = [order] if isinstance(order, str) else order
         self.cls_mode = cls_mode
         self.shuffle_orders = shuffle_orders
+        self.shuffle_orders_eval = (
+            shuffle_orders if shuffle_orders_eval is None else shuffle_orders_eval
+        )
         self.T_dim = T_dim
 
         assert self.num_stages == len(stride) + 1
@@ -597,7 +611,10 @@ class PointTransformerV3Time(PointModule):
                 adaptive=pdnorm_adaptive,
             )
         else:
-            bn_layer = partial(nn.BatchNorm1d, eps=1e-3, momentum=0.01)
+            if turn_off_bn:
+                bn_layer = nn.Identity
+            else:
+                bn_layer = partial(nn.BatchNorm1d, eps=1e-3, momentum=0.01)
         if pdnorm_ln:
             ln_layer = partial(
                 PDNorm,
@@ -616,12 +633,21 @@ class PointTransformerV3Time(PointModule):
             self.fc_t2 = nn.Linear(4 * T_dim, T_dim)
             self.activation = swish
 
-        self.embedding = Embedding(
-            in_channels=in_channels,
-            embed_channels=enc_channels[0],
-            norm_layer=bn_layer,
-            act_layer=act_layer,
-        )
+        if embedding_type == "PT_embedding":
+            self.embedding = Embedding(
+                in_channels=in_channels,
+                embed_channels=enc_channels[0],
+                norm_layer=bn_layer,
+                act_layer=act_layer,
+            )
+        elif embedding_type == "MLP":
+            self.embedding = PointSequential(
+                nn.Linear(in_channels, enc_channels[0]),
+                bn_layer(enc_channels[0]),
+                act_layer(),
+            )
+        else:
+            raise ValueError(f"Unsupported embedding_type={embedding_type!r}")
 
         # encoder
         enc_drop_path = [
@@ -641,6 +667,8 @@ class PointTransformerV3Time(PointModule):
                         stride=stride[s - 1],
                         norm_layer=bn_layer,
                         act_layer=act_layer,
+                        shuffle_orders=shuffle_orders,
+                        shuffle_orders_eval=shuffle_orders_eval,
                         T_dim=T_dim,
                     ),
                     name="down",
@@ -725,7 +753,8 @@ class PointTransformerV3Time(PointModule):
 
     def forward(self, data_dict):
         point = Point(data_dict)
-        point.serialization(order=self.order, shuffle_orders=self.shuffle_orders)
+        shuffle_orders = self.shuffle_orders if self.training else self.shuffle_orders_eval
+        point.serialization(order=self.order, shuffle_orders=shuffle_orders)
         point.sparsify()
 
         if self.T_dim != -1 and "t_emb" in point.keys():
